@@ -1,3 +1,10 @@
 [workspace]
 members = ["audioipc", "client", "server", "ipctest"]
 
+
+# DO NOT LAND: use cubeb-rs from mozilla/cubeb-rs#140 until it is released.
+[patch.crates-io]
+cubeb = { git = "https://github.com/mozilla/cubeb-rs", branch = "ops-take-shared-self" }
+cubeb-backend = { git = "https://github.com/mozilla/cubeb-rs", branch = "ops-take-shared-self" }
+cubeb-core = { git = "https://github.com/mozilla/cubeb-rs", branch = "ops-take-shared-self" }
+cubeb-sys = { git = "https://github.com/mozilla/cubeb-rs", branch = "ops-take-shared-self" }
