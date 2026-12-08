@@ -16,13 +16,13 @@ use audioipc::{ipccore, rpccore, sys, PlatformHandle};
 use cubeb::InputProcessingParams;
 use cubeb_core as cubeb;
 use cubeb_core::ffi;
+use std::cell::RefCell;
 use std::convert::{TryFrom, TryInto};
 use std::ffi::CStr;
-use std::mem::size_of;
 use std::os::raw::{c_int, c_long, c_void};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::{cell::RefCell, sync::Mutex};
+use std::sync::{Arc, Mutex};
 use std::{panic, slice};
 
 use audioipc::errors::{Error, Result};
@@ -214,8 +214,9 @@ struct ServerStreamCallbacks {
     input_frame_size: Option<usize>,
     /// Size of output frame in bytes
     output_frame_size: Option<usize>,
-    /// Shared memory buffer for transporting audio data to/from client
-    shm: SharedMem,
+    /// Shared memory buffer for transporting audio data to/from client. Only
+    /// the data callback uses it, so the lock is never contended.
+    shm: Mutex<SharedMem>,
     /// RPC interface for data_callback (on OS audio thread) to server callback thread
     data_callback_rpc: rpccore::Proxy<CallbackReq, CallbackResp>,
     /// RPC interface for state_callback (on any thread) to server callback thread
@@ -229,7 +230,7 @@ struct ServerStreamCallbacks {
 }
 
 impl ServerStreamCallbacks {
-    fn data_callback(&mut self, input: &[u8], output: &mut [u8], nframes: isize) -> isize {
+    fn data_callback(&self, input: &[u8], output: &mut [u8], nframes: isize) -> isize {
         trace!(
             "Stream data callback: {} {} {}",
             nframes,
@@ -241,30 +242,30 @@ impl ServerStreamCallbacks {
             return cubeb::ffi::CUBEB_ERROR.try_into().unwrap();
         }
 
+        let mut shm = self.shm.lock().unwrap();
+
         if self.input_frame_size.is_some() {
-            if input.len() > self.shm.get_size() {
+            if input.len() > shm.get_size() {
                 debug!(
                     "bad input size: input={} shm={}",
                     input.len(),
-                    self.shm.get_size()
+                    shm.get_size()
                 );
                 return cubeb::ffi::CUBEB_ERROR.try_into().unwrap();
             }
             unsafe {
-                self.shm
-                    .get_mut_slice(input.len())
+                shm.get_mut_slice(input.len())
                     .unwrap()
                     .copy_from_slice(input);
             }
         }
 
-        if self.output_frame_size.is_some()
-            && (output.is_empty() || output.len() > self.shm.get_size())
+        if self.output_frame_size.is_some() && (output.is_empty() || output.len() > shm.get_size())
         {
             debug!(
                 "bad output size: output={} shm={}",
                 output.len(),
-                self.shm.get_size()
+                shm.get_size()
             );
             return cubeb::ffi::CUBEB_ERROR.try_into().unwrap();
         }
@@ -291,17 +292,17 @@ impl ServerStreamCallbacks {
                     let Some(nbytes) = frames.checked_mul(output_frame_size) else {
                         return cubeb::ffi::CUBEB_ERROR.try_into().unwrap();
                     };
-                    if nbytes > output.len() || nbytes > self.shm.get_size() {
+                    if nbytes > output.len() || nbytes > shm.get_size() {
                         debug!(
                             "bad callback response: nbytes={} output={} shm={}",
                             nbytes,
                             output.len(),
-                            self.shm.get_size()
+                            shm.get_size()
                         );
                         return cubeb::ffi::CUBEB_ERROR.try_into().unwrap();
                     }
                     unsafe {
-                        output[..nbytes].copy_from_slice(self.shm.get_slice(nbytes).unwrap());
+                        output[..nbytes].copy_from_slice(shm.get_slice(nbytes).unwrap());
                     }
                 }
                 frames
@@ -415,7 +416,7 @@ fn validate_stream_create_params(params: &StreamCreateParams) -> cubeb::Result<(
 
 struct ServerStream {
     stream: Option<cubeb::Stream>,
-    cbs: Box<ServerStreamCallbacks>,
+    cbs: Arc<ServerStreamCallbacks>,
     client_pipe: Option<PlatformHandle>,
     params: Option<StreamCreateParams>,
 }
@@ -825,10 +826,10 @@ impl CubebServer {
             .callback_thread
             .bind_client::<CallbackClient>(server_pipe)?;
 
-        let cbs = Box::new(ServerStreamCallbacks {
+        let cbs = Arc::new(ServerStreamCallbacks {
             input_frame_size,
             output_frame_size,
-            shm,
+            shm: Mutex::new(shm),
             state_callback_rpc: rpc.clone(),
             device_change_callback_rpc: rpc.clone(),
             data_callback_rpc: rpc,
@@ -915,8 +916,7 @@ impl CubebServer {
         );
 
         let server_stream = &self.streams[stm_tok];
-        assert!(size_of::<Box<ServerStreamCallbacks>>() == size_of::<usize>());
-        let user_ptr = server_stream.cbs.as_ref() as *const ServerStreamCallbacks as *mut c_void;
+        let user_ptr = Arc::as_ptr(&server_stream.cbs) as *mut c_void;
 
         let stream = unsafe {
             let stream = context.stream_init(
@@ -955,7 +955,12 @@ impl CubebServer {
     }
 }
 
-// C callable callbacks
+// C callable callbacks. cubeb calls them on its own threads while the server
+// keeps using the state they're given, so they only get shared access to it.
+const _: () = assert_sync::<ServerStreamCallbacks>();
+
+const fn assert_sync<T: Sync>() {}
+
 unsafe extern "C" fn data_cb_c(
     _: *mut ffi::cubeb_stream,
     user_ptr: *mut c_void,
@@ -964,7 +969,7 @@ unsafe extern "C" fn data_cb_c(
     nframes: c_long,
 ) -> c_long {
     let ok = panic::catch_unwind(|| {
-        let cbs = &mut *(user_ptr as *mut ServerStreamCallbacks);
+        let cbs = &*(user_ptr as *const ServerStreamCallbacks);
         let input = if input_buffer.is_null() {
             &[]
         } else {
@@ -989,7 +994,7 @@ unsafe extern "C" fn state_cb_c(
 ) {
     let ok = panic::catch_unwind(|| {
         let state = cubeb::State::from(state);
-        let cbs = &mut *(user_ptr as *mut ServerStreamCallbacks);
+        let cbs = &*(user_ptr as *const ServerStreamCallbacks);
         cbs.state_callback(state);
     });
     ok.expect("State callback panicked");
@@ -997,7 +1002,7 @@ unsafe extern "C" fn state_cb_c(
 
 unsafe extern "C" fn device_change_cb_c(user_ptr: *mut c_void) {
     let ok = panic::catch_unwind(|| {
-        let cbs = &mut *(user_ptr as *mut ServerStreamCallbacks);
+        let cbs = &*(user_ptr as *const ServerStreamCallbacks);
         cbs.device_change_callback();
     });
     ok.expect("Device change callback panicked");
