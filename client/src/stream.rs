@@ -39,11 +39,12 @@ pub struct ClientStream<'ctx> {
     // This must be a reference to Context for cubeb, cubeb accesses
     // stream methods via stream->context->ops
     context: &'ctx ClientContext,
-    user_ptr: *mut c_void,
+    // C reads this as `void *`; stored as usize so the stream is Sync.
+    user_ptr: usize,
     token: usize,
     device_change_cb: Arc<Mutex<ffi::cubeb_device_changed_callback>>,
     // Signals ClientStream that CallbackServer has dropped.
-    shutdown_rx: mpsc::Receiver<()>,
+    shutdown_rx: Mutex<mpsc::Receiver<()>>,
 }
 
 struct CallbackServer {
@@ -246,10 +247,10 @@ impl<'ctx> ClientStream<'ctx> {
 
         let stream = Box::into_raw(Box::new(ClientStream {
             context: ctx,
-            user_ptr,
+            user_ptr: user_ptr as usize,
             token: data.token,
             device_change_cb,
-            shutdown_rx,
+            shutdown_rx: Mutex::new(shutdown_rx),
         }));
         Ok(unsafe { Stream::from_ptr(stream as *mut _) })
     }
@@ -265,55 +266,55 @@ impl Drop for ClientStream<'_> {
         // once the connection close is detected.  Dropping CallbackServer will
         // cause the shutdown channel to error on recv, which we rely on to
         // synchronize with CallbackServer dropping.
-        let _ = self.shutdown_rx.recv();
+        let _ = self.shutdown_rx.get_mut().unwrap().recv();
         debug!("ClientStream dropped");
     }
 }
 
 impl StreamOps for ClientStream<'_> {
-    fn start(&mut self) -> Result<()> {
+    fn start(&self) -> Result<()> {
         assert_not_in_callback();
         let rpc = self.context.rpc();
         send_recv!(rpc, StreamStart(self.token) => StreamStarted)
     }
 
-    fn stop(&mut self) -> Result<()> {
+    fn stop(&self) -> Result<()> {
         assert_not_in_callback();
         let rpc = self.context.rpc();
         send_recv!(rpc, StreamStop(self.token) => StreamStopped)
     }
 
-    fn position(&mut self) -> Result<u64> {
+    fn position(&self) -> Result<u64> {
         assert_not_in_callback();
         let rpc = self.context.rpc();
         send_recv!(rpc, StreamGetPosition(self.token) => StreamPosition())
     }
 
-    fn latency(&mut self) -> Result<u32> {
+    fn latency(&self) -> Result<u32> {
         assert_not_in_callback();
         let rpc = self.context.rpc();
         send_recv!(rpc, StreamGetLatency(self.token) => StreamLatency())
     }
 
-    fn input_latency(&mut self) -> Result<u32> {
+    fn input_latency(&self) -> Result<u32> {
         assert_not_in_callback();
         let rpc = self.context.rpc();
         send_recv!(rpc, StreamGetInputLatency(self.token) => StreamInputLatency())
     }
 
-    fn set_volume(&mut self, volume: f32) -> Result<()> {
+    fn set_volume(&self, volume: f32) -> Result<()> {
         assert_not_in_callback();
         let rpc = self.context.rpc();
         send_recv!(rpc, StreamSetVolume(self.token, volume) => StreamVolumeSet)
     }
 
-    fn set_name(&mut self, name: &CStr) -> Result<()> {
+    fn set_name(&self, name: &CStr) -> Result<()> {
         assert_not_in_callback();
         let rpc = self.context.rpc();
         send_recv!(rpc, StreamSetName(self.token, name.to_owned()) => StreamNameSet)
     }
 
-    fn current_device(&mut self) -> Result<&DeviceRef> {
+    fn current_device(&self) -> Result<&DeviceRef> {
         assert_not_in_callback();
         let rpc = self.context.rpc();
         match send_recv!(rpc, StreamGetCurrentDevice(self.token) => StreamCurrentDevice()) {
@@ -322,19 +323,19 @@ impl StreamOps for ClientStream<'_> {
         }
     }
 
-    fn set_input_mute(&mut self, mute: bool) -> Result<()> {
+    fn set_input_mute(&self, mute: bool) -> Result<()> {
         assert_not_in_callback();
         let rpc = self.context.rpc();
         send_recv!(rpc, StreamSetInputMute(self.token, mute) => StreamInputMuteSet)
     }
 
-    fn set_input_processing_params(&mut self, params: InputProcessingParams) -> Result<()> {
+    fn set_input_processing_params(&self, params: InputProcessingParams) -> Result<()> {
         assert_not_in_callback();
         let rpc = self.context.rpc();
         send_recv!(rpc, StreamSetInputProcessingParams(self.token, params.bits()) => StreamInputProcessingParamsSet)
     }
 
-    fn device_destroy(&mut self, device: &DeviceRef) -> Result<()> {
+    fn device_destroy(&self, device: &DeviceRef) -> Result<()> {
         assert_not_in_callback();
         if device.as_ptr().is_null() {
             Err(Error::Error)
@@ -347,7 +348,7 @@ impl StreamOps for ClientStream<'_> {
     }
 
     fn register_device_changed_callback(
-        &mut self,
+        &self,
         device_changed_callback: ffi::cubeb_device_changed_callback,
     ) -> Result<()> {
         assert_not_in_callback();

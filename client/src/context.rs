@@ -39,12 +39,14 @@ pub const CLIENT_OPS: Ops = capi_new!(ClientContext, ClientStream);
 // common fields.
 #[repr(C)]
 pub struct ClientContext {
-    _ops: *const Ops,
+    // C reads this as `const struct cubeb_ops *`; stored as usize so the
+    // context is Sync.
+    _ops: usize,
     rpc: rpccore::Proxy<ServerMessage, ClientMessage>,
     rpc_thread: ipccore::EventLoopThread,
     callback_thread: ipccore::EventLoopThread,
     backend_id: CString,
-    device_collection_rpc: bool,
+    device_collection_rpc: Mutex<bool>,
     device_collection_callbacks: Arc<Mutex<DeviceCollectionCallbacks>>,
 }
 
@@ -201,39 +203,39 @@ impl ContextOps for ClientContext {
         .map_err(|_| Error::Error)?;
 
         let ctx = Box::new(ClientContext {
-            _ops: &CLIENT_OPS as *const _,
+            _ops: &CLIENT_OPS as *const Ops as usize,
             rpc,
             rpc_thread,
             callback_thread,
             backend_id,
-            device_collection_rpc: false,
+            device_collection_rpc: Mutex::new(false),
             device_collection_callbacks: Arc::new(Mutex::new(Default::default())),
         });
         Ok(ctx)
     }
 
-    fn backend_id(&mut self) -> &CStr {
+    fn backend_id(&self) -> &CStr {
         assert_not_in_callback();
         self.backend_id.as_c_str()
     }
 
-    fn max_channel_count(&mut self) -> Result<u32> {
+    fn max_channel_count(&self) -> Result<u32> {
         assert_not_in_callback();
         send_recv!(self.rpc(), ContextGetMaxChannelCount => ContextMaxChannelCount())
     }
 
-    fn min_latency(&mut self, params: StreamParams) -> Result<u32> {
+    fn min_latency(&self, params: StreamParams) -> Result<u32> {
         assert_not_in_callback();
         let params = messages::StreamParams::from(params.as_ref());
         send_recv!(self.rpc(), ContextGetMinLatency(params) => ContextMinLatency())
     }
 
-    fn preferred_sample_rate(&mut self) -> Result<u32> {
+    fn preferred_sample_rate(&self) -> Result<u32> {
         assert_not_in_callback();
         send_recv!(self.rpc(), ContextGetPreferredSampleRate => ContextPreferredSampleRate())
     }
 
-    fn supported_input_processing_params(&mut self) -> Result<InputProcessingParams> {
+    fn supported_input_processing_params(&self) -> Result<InputProcessingParams> {
         assert_not_in_callback();
         send_recv!(self.rpc(),
                    ContextGetSupportedInputProcessingParams =>
@@ -241,10 +243,7 @@ impl ContextOps for ClientContext {
         .map(InputProcessingParams::from_bits_truncate)
     }
 
-    fn enumerate_devices(
-        &mut self,
-        devtype: DeviceType,
-    ) -> Result<Box<[cubeb_backend::DeviceInfo]>> {
+    fn enumerate_devices(&self, devtype: DeviceType) -> Result<Box<[cubeb_backend::DeviceInfo]>> {
         assert_not_in_callback();
         let v: Vec<cubeb_backend::DeviceInfo> = send_recv!(
             self.rpc(), ContextGetDeviceEnumeration(devtype.bits()) => ContextEnumeratedDevices())?
@@ -255,7 +254,7 @@ impl ContextOps for ClientContext {
     }
 
     fn device_collection_destroy(
-        &mut self,
+        &self,
         collection: Box<[cubeb_backend::DeviceInfo]>,
     ) -> Result<()> {
         assert_not_in_callback();
@@ -278,7 +277,7 @@ impl ContextOps for ClientContext {
     }
 
     fn stream_init(
-        &mut self,
+        &self,
         stream_name: Option<&CStr>,
         input_device: DeviceId,
         input_stream_params: Option<&StreamParamsRef>,
@@ -309,14 +308,17 @@ impl ContextOps for ClientContext {
     }
 
     fn register_device_collection_changed(
-        &mut self,
+        &self,
         devtype: DeviceType,
         collection_changed_callback: ffi::cubeb_device_collection_changed_callback,
         user_ptr: *mut c_void,
     ) -> Result<()> {
         assert_not_in_callback();
 
-        if !self.device_collection_rpc {
+        // Held until registration completes, so concurrent registrations
+        // set up the callback server only once.
+        let mut device_collection_rpc = self.device_collection_rpc.lock().unwrap();
+        if !*device_collection_rpc {
             let mut fd = send_recv!(self.rpc(),
                                  ContextSetupDeviceCollectionCallback =>
                                  ContextSetupDeviceCollectionCallback())?;
@@ -330,7 +332,7 @@ impl ContextOps for ClientContext {
             self.rpc_handle()
                 .bind_server(server, stream)
                 .map_err(|_| Error::Error)?;
-            self.device_collection_rpc = true;
+            *device_collection_rpc = true;
         }
 
         {
