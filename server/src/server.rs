@@ -20,7 +20,6 @@ use std::cell::RefCell;
 use std::convert::{TryFrom, TryInto};
 use std::ffi::CStr;
 use std::os::raw::{c_int, c_long, c_void};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::{panic, slice};
@@ -39,7 +38,7 @@ fn stream_init_error(err: Error) -> ClientMessage {
 }
 
 struct CubebDeviceCollectionManager {
-    servers: Mutex<Vec<(Rc<DeviceCollectionChangeCallback>, cubeb::DeviceType)>>,
+    servers: Mutex<Vec<(Arc<DeviceCollectionChangeCallback>, cubeb::DeviceType)>>,
 }
 
 impl CubebDeviceCollectionManager {
@@ -52,7 +51,7 @@ impl CubebDeviceCollectionManager {
     fn register(
         &self,
         context: &cubeb::Context,
-        server: &Rc<DeviceCollectionChangeCallback>,
+        server: &Arc<DeviceCollectionChangeCallback>,
         devtype: cubeb::DeviceType,
     ) -> cubeb::Result<()> {
         let mut servers = self.servers.lock().unwrap();
@@ -66,11 +65,11 @@ impl CubebDeviceCollectionManager {
     fn unregister(
         &self,
         context: &cubeb::Context,
-        server: &Rc<DeviceCollectionChangeCallback>,
+        server: &Arc<DeviceCollectionChangeCallback>,
         devtype: cubeb::DeviceType,
     ) -> cubeb::Result<()> {
         let mut servers = self.servers.lock().unwrap();
-        servers.retain(|(s, d)| !Rc::ptr_eq(s, server) || d != &devtype);
+        servers.retain(|(s, d)| !Arc::ptr_eq(s, server) || d != &devtype);
         if servers.is_empty() {
             self.internal_register(context, false)?;
         }
@@ -157,8 +156,10 @@ impl DevIdMap {
 }
 
 struct CubebContextState {
-    // `manager` must be dropped before the `context` is destroyed.
-    manager: CubebDeviceCollectionManager,
+    // `manager` must be dropped before the `context` is destroyed. A separate
+    // allocation, so that borrowing the state mutably doesn't alias the
+    // collection-changed callbacks' references to it. It is never cloned.
+    manager: Arc<CubebDeviceCollectionManager>,
     context: cubeb::Result<cubeb::Context>,
 }
 
@@ -176,13 +177,13 @@ fn cubeb_init_from_context_params() -> cubeb::Result<cubeb::Context> {
 
 fn with_local_context<T, F>(f: F) -> T
 where
-    F: FnOnce(&cubeb::Result<cubeb::Context>, &mut CubebDeviceCollectionManager) -> T,
+    F: FnOnce(&cubeb::Result<cubeb::Context>, &CubebDeviceCollectionManager) -> T,
 {
     CONTEXT_KEY.with(|k| {
         let mut state = k.borrow_mut();
         if state.is_none() {
             *state = Some(CubebContextState {
-                manager: CubebDeviceCollectionManager::new(),
+                manager: Arc::new(CubebDeviceCollectionManager::new()),
                 context: cubeb_init_from_context_params(),
             });
         }
@@ -447,7 +448,7 @@ pub struct CubebServer {
     device_collection_thread: ipccore::EventLoopHandle,
     streams: slab::Slab<ServerStream>,
     remote_pid: Option<u32>,
-    device_collection_change_callbacks: Option<Rc<DeviceCollectionChangeCallback>>,
+    device_collection_change_callbacks: Option<Arc<DeviceCollectionChangeCallback>>,
     devidmap: DevIdMap,
     shm_area_size: usize,
 }
@@ -539,7 +540,7 @@ impl CubebServer {
     fn process_msg(
         &mut self,
         context: &cubeb::Context,
-        manager: &mut CubebDeviceCollectionManager,
+        manager: &CubebDeviceCollectionManager,
         msg: &ServerMessage,
     ) -> ClientMessage {
         let resp: ClientMessage = match *msg {
@@ -716,7 +717,7 @@ impl CubebServer {
                 };
 
                 self.device_collection_change_callbacks =
-                    Some(Rc::new(DeviceCollectionChangeCallback { rpc }));
+                    Some(Arc::new(DeviceCollectionChangeCallback { rpc }));
                 let fd = RegisterDeviceCollectionChanged {
                     platform_handle: SerializableHandle::new(client_pipe, self.remote_pid.unwrap()),
                 };
@@ -764,7 +765,7 @@ impl CubebServer {
     fn process_register_device_collection_changed(
         &mut self,
         context: &cubeb::Context,
-        manager: &mut CubebDeviceCollectionManager,
+        manager: &CubebDeviceCollectionManager,
         devtype: cubeb::DeviceType,
         enable: bool,
     ) -> cubeb::Result<ClientMessage> {
@@ -958,6 +959,7 @@ impl CubebServer {
 // C callable callbacks. cubeb calls them on its own threads while the server
 // keeps using the state they're given, so they only get shared access to it.
 const _: () = assert_sync::<ServerStreamCallbacks>();
+const _: () = assert_sync::<CubebDeviceCollectionManager>();
 
 const fn assert_sync<T: Sync>() {}
 
@@ -1013,7 +1015,7 @@ unsafe extern "C" fn device_collection_changed_input_cb_c(
     user_ptr: *mut c_void,
 ) {
     let ok = panic::catch_unwind(|| {
-        let manager = &mut *(user_ptr as *mut CubebDeviceCollectionManager);
+        let manager = &*(user_ptr as *const CubebDeviceCollectionManager);
         manager.device_collection_changed_callback(ffi::CUBEB_DEVICE_TYPE_INPUT);
     });
     ok.expect("Collection changed (input) callback panicked");
@@ -1024,7 +1026,7 @@ unsafe extern "C" fn device_collection_changed_output_cb_c(
     user_ptr: *mut c_void,
 ) {
     let ok = panic::catch_unwind(|| {
-        let manager = &mut *(user_ptr as *mut CubebDeviceCollectionManager);
+        let manager = &*(user_ptr as *const CubebDeviceCollectionManager);
         manager.device_collection_changed_callback(ffi::CUBEB_DEVICE_TYPE_OUTPUT);
     });
     ok.expect("Collection changed (output) callback panicked");
