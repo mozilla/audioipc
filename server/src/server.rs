@@ -388,6 +388,14 @@ fn validate_stream_params(p: &StreamParams) -> cubeb::Result<()> {
     }
 }
 
+fn validate_volume(volume: f32) -> cubeb::Result<()> {
+    if (0.0..=1.0).contains(&volume) {
+        Ok(())
+    } else {
+        Err(cubeb::Error::InvalidParameter)
+    }
+}
+
 fn validate_stream_create_params(params: &StreamCreateParams) -> cubeb::Result<()> {
     if params.input_stream_params.is_none() && params.output_stream_params.is_none() {
         return Err(cubeb::Error::InvalidParameter);
@@ -650,10 +658,13 @@ impl CubebServer {
                 .map(ClientMessage::StreamInputLatency)
                 .unwrap_or_else(error),
 
-            ServerMessage::StreamSetVolume(stm_tok, volume) => try_stream!(self, stm_tok)
-                .set_volume(volume)
-                .map(|_| ClientMessage::StreamVolumeSet)
-                .unwrap_or_else(error),
+            ServerMessage::StreamSetVolume(stm_tok, volume) => match validate_volume(volume) {
+                Ok(()) => try_stream!(self, stm_tok)
+                    .set_volume(volume)
+                    .map(|_| ClientMessage::StreamVolumeSet)
+                    .unwrap_or_else(error),
+                Err(err) => error(err),
+            },
 
             ServerMessage::StreamSetName(stm_tok, ref name) => try_stream!(self, stm_tok)
                 .set_name(name)
@@ -1026,7 +1037,7 @@ unsafe extern "C" fn device_collection_changed_output_cb_c(
 }
 
 #[cfg(test)]
-mod stream_init_error_tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -1042,5 +1053,23 @@ mod stream_init_error_tests {
         assert!(
             matches!(stream_init_error(Error::Disconnected), ClientMessage::Error(code) if code == cubeb::Error::Error as c_int)
         );
+    }
+
+    #[test]
+    fn validates_volume() {
+        for volume in [0.0, -0.0, 0.5, 1.0] {
+            assert_eq!(validate_volume(volume), Ok(()));
+        }
+
+        for volume in [
+            -0.01,
+            1.01,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(0x7fc0_0001),
+        ] {
+            assert_eq!(validate_volume(volume), Err(cubeb::Error::InvalidParameter));
+        }
     }
 }
